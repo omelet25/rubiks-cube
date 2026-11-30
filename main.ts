@@ -524,7 +524,7 @@ let nodeLimit = 0;
 // inside the 60 second wall on one CPU; see the self-check notes. Each
 // cube may use an equal share of the budget remaining at its turn, so
 // nodes a cube does not spend flow to the later cubes.
-const SET_NODE_BUDGET = 620_000_000;
+const SET_NODE_BUDGET = 760_000_000;
 const SECURE_NODE_CAP = 4_000_000;
 // In the improvement search, a viewpoint's phase-1 prefix is first
 // capped at (its phase-1 bound + D1_SLACK): good solutions split close
@@ -561,8 +561,12 @@ function dfs2(ctx: SearchCtx, cp: number, ep: number, sp: number, g: number, lim
     ctx.found2 = g;
     return true;
   }
-  const h = Math.max(cornerPrun[sp * N_CORNPERM + cp], edgePrun[sp * N_EDGEPERM + ep]);
-  if (g + h > limit) return false;
+  // Lazy bound: the second table is read only when the first one does
+  // not already prune (the max needs both, but a prune needs only one).
+  const rest = limit - g;
+  const hC = cornerPrun[sp * N_CORNPERM + cp];
+  if (hC > rest) return false;
+  if (edgePrun[sp * N_EDGEPERM + ep] > rest) return false;
   const prevAxis = prevFace < 0 ? -1 : prevFace % 3;
   for (let j = 0; j < 10; j++) {
     const m = P2_MOVES[j];
@@ -637,12 +641,14 @@ interface Ctx extends SearchCtx {
 // last entry into G1 shows no solution is lost).
 function dfs1(ctx: Ctx, twist: number, flip: number, slice: number, g: number, prevFace: number): boolean {
   if (++nodeUsed > nodeLimit) throw ABORT;
-  const h = Math.max(
-    twistPrun[slice * N_TWIST + twist],
-    flipPrun[slice * N_FLIP + flip],
-    orientPrun[twist * N_FLIP + flip],
-  );
-  if (h > ctx.d1 - g) return false;
+  // Lazy bound: read the two slice tables first; the large (twist,
+  // flip) table is touched only when they do not already prune.
+  const rest = ctx.d1 - g;
+  const hT = twistPrun[slice * N_TWIST + twist];
+  if (hT > rest) return false;
+  const hF = flipPrun[slice * N_FLIP + flip];
+  if (hF > rest) return false;
+  if (orientPrun[twist * N_FLIP + flip] > rest) return false;
   if (twist === 0 && flip === 0 && slice === 0) {
     if (g < ctx.d1) return false;
     const found = tryPhase2(ctx);
@@ -922,13 +928,21 @@ function phase1Bound(c: Cubie): number {
   );
 }
 
-// Solve one cube, spending nodes at most until the counter reaches
-// allowanceEnd. Returns the best solution found (original frame), or
-// null when even the securing search failed (should not happen for a
-// real cube: a two-phase solution always exists well inside the caps).
-function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
-  if (isSolved(base)) return [];
-  const baseStr = toFacelets(base);
+interface CubeWork {
+  views: View[];
+  best: number[];
+  bestSplit: number[];
+  floor: number;
+  deep: boolean[];
+  exhaustedBelow: number[];
+}
+
+// Build the viewpoints of one cube and secure a first solution from
+// the plain viewpoint. Returns null when even the securing search
+// failed (should not happen for a real cube: a two-phase solution
+// always exists well inside the caps).
+function prepareWork(base: Cubie, secureEnd: number): CubeWork | null {
+  if (isSolved(base)) return { views: [], best: [], bestSplit: [], floor: 0, deep: [], exhaustedBelow: [] };
   const views: View[] = [];
   for (let r = 0; r < ROTATIONS.length; r++) {
     for (const inv of [false, true]) {
@@ -953,20 +967,26 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
   for (const v of views) if (v.h1 > floor) floor = v.h1;
 
   // Secure a first solution from the plain viewpoint.
-  let best: number[] | null = null;
   const bestSplit = new Array<number>(views.length).fill(0);
-  const secureEnd = Math.min(nodeUsed + SECURE_NODE_CAP, allowanceEnd);
-  let r = solveFirst(views[0].cube, 24, secureEnd);
+  const firstEnd = Math.min(nodeUsed + SECURE_NODE_CAP, secureEnd);
+  let r = solveFirst(views[0].cube, 24, firstEnd);
   if (r.moves === null) {
-    r = solveFirst(views[0].cube, 30, allowanceEnd);
+    r = solveFirst(views[0].cube, 30, secureEnd);
   }
-  if (r.moves !== null) {
-    best = mergeMoves(mapBack(r.moves, views[0].rot, views[0].inv));
-    bestSplit[0] = r.split1;
-  }
-  if (best === null) return null;
+  if (r.moves === null) return null;
+  const best = mergeMoves(mapBack(r.moves, views[0].rot, views[0].inv));
+  bestSplit[0] = r.split1;
+  return {
+    views,
+    best,
+    bestSplit,
+    floor,
+    deep: views.map((_, vi) => vi < DEEP_VIEWS),
+    exhaustedBelow: new Array<number>(views.length).fill(0),
+  };
+}
 
-  // Improvement. Two tiers of viewpoints:
+// Improvement. Two tiers of viewpoints:
   //   * a deep set (the first DEEP_VIEWS viewpoints in the order
   //     above) that receives large, repeated slices in weight order --
   //     depth on a few viewpoints finds more than thin slices on all;
@@ -980,14 +1000,20 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
   // viewpoint's phase-1 prefix (see D1_SLACK) and may spend at most
   // 70% of the cube's allowance; the rest is reserved for a final
   // uncapped phase, whose wider prefixes some cubes need.
+function improveWork(w: CubeWork, allowanceEnd: number, mode: 'full' | 'uncappedOnly'): void {
+  const views = w.views;
+  const bestSplit = w.bestSplit;
+  const floor = w.floor;
+  let best = w.best;
   const weight = views.map((v) => (v.rot === ROTATIONS[0] ? (v.inv ? 4 : 8) : 1));
-  const deep = views.map((_, vi) => vi < DEEP_VIEWS);
+  const deep = w.deep;
   const cubeStart = nodeUsed;
-  for (const capped of [true, false]) {
-    const phaseEnd = capped
+  const phases: boolean[] = mode === 'full' ? [true, false] : [false];
+  for (const capped of phases) {
+    const phaseEnd = mode === 'full' && capped
       ? cubeStart + Math.floor((allowanceEnd - cubeStart) * 0.7)
       : allowanceEnd;
-    if (capped) {
+    if (mode === 'full' && capped) {
       // Screening pass over the non-deep viewpoints.
       for (let vi = 0; vi < views.length && nodeUsed < phaseEnd && best.length > floor; vi++) {
         if (deep[vi] || views[vi].h1 >= best.length) continue;
@@ -1007,7 +1033,12 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
     while (nodeUsed < phaseEnd && best.length > floor) {
       const active: number[] = [];
       for (let vi = 0; vi < views.length; vi++) {
-        if (deep[vi] && !exhausted[vi] && views[vi].h1 < best.length) active.push(vi);
+        if (!deep[vi] || exhausted[vi] || views[vi].h1 >= best.length) continue;
+        // A viewpoint exhaustively searched (uncapped) for a solution
+        // shorter than exhaustedBelow[vi] has none; the incumbent only
+        // shrinks, so it never needs an uncapped search again.
+        if (!capped && w.exhaustedBelow[vi] > 0 && best.length <= w.exhaustedBelow[vi]) continue;
+        active.push(vi);
       }
       if (active.length === 0) break;
       for (let ai = 0; ai < active.length; ai++) {
@@ -1020,6 +1051,7 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
         while (nodeUsed < sliceEnd && best.length > floor) {
           const cap = capped ? Math.max(view.h1 + D1_SLACK, bestSplit[vi]) : best.length - 1;
           const hint = bestSplit[vi] > 0 ? bestSplit[vi] : view.h1 + 3;
+          const boundAtCall = best.length;
           const res = improveUpTo(view.cube, best.length, sliceEnd, cap, hint);
           if (res.moves !== null) {
             const cand = mergeMoves(mapBack(res.moves, view.rot, view.inv));
@@ -1029,6 +1061,7 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
             }
           } else if (!res.aborted) {
             exhausted[vi] = true; // cannot beat best (under this cap)
+            if (!capped) w.exhaustedBelow[vi] = boundAtCall;
             break;
           } else {
             break; // slice spent
@@ -1037,7 +1070,7 @@ function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
       }
     }
   }
-  return best;
+  w.best = best;
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,6 +1080,18 @@ const MOVE_SUFFIX = ['', '2', "'"];
 
 function moveName(m: number): string {
   return FACES[(m / 3) | 0] + MOVE_SUFFIX[m % 3];
+}
+
+// Solve one cube end to end: secure a first solution, then improve
+// it until the cube's allowance (an equal share of the budget that
+// remains at its turn) is spent.
+function solveCube(base: Cubie, allowanceEnd: number): number[] | null {
+  const w = prepareWork(base, allowanceEnd);
+  if (w === null) return null;
+  if (w.best.length > w.floor && allowanceEnd > nodeUsed) {
+    improveWork(w, allowanceEnd, 'full');
+  }
+  return w.best;
 }
 
 function main(): void {
