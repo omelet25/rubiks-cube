@@ -17,6 +17,16 @@
 //     is spent;
 //   * every cube is attacked from all 48 viewpoints (24 whole-cube
 //     rotations x the inverse cube) and the shortest solution wins;
+//   * an exact meet-in-the-middle table for phase 1: at start-up a
+//     breadth-first search from the solved state marks every
+//     (twist, flip, slice) state whose exact phase-1 distance is at
+//     most 7 in a bitset. In the phase-1 search, a node with exactly
+//     7 moves left to its depth target consults the bitset first:
+//     states absent from it are provably too far away, which prunes
+//     the barren subtrees the pairwise pruning tables cannot see
+//     (their bound saturates at 7 while the true distance is 8+).
+//     This replaces the pairwise bound check at that depth, where
+//     the exact distance never exceeds the pairwise bound's verdict;
 //   * all move and pruning tables are generated deterministically at
 //     start-up from the six basic face turns (nothing is shipped as data);
 //   * the budget is counted in search nodes only. The program never reads
@@ -505,6 +515,54 @@ function buildPruningTables(): void {
 function buildTables(): void {
   buildMoveTables();
   buildPruningTables();
+  buildMitmTable();
+}
+
+// ---------------------------------------------------------------------------
+// Exact phase-1 frontier table (meet in the middle)
+//
+// mitmBits has one bit per (twist, flip, slice) state, packed as
+// (twist * N_FLIP + flip) * N_SLICE + slice: the bit is set exactly
+// when the state's phase-1 distance (moves needed to reach G1) is at
+// most MITM_DEPTH. It is built by breadth-first expansion from the
+// solved state over the three phase-1 move tables. The deepest layer
+// is only marked, never stored, so the frontier buffers stay small;
+// the bitset itself is 2,217,105,920 bits (about 264 MiB).
+
+const MITM_DEPTH = 7;
+
+let mitmBits: Uint8Array;
+
+function buildMitmTable(): void {
+  const nStates = N_TWIST * N_FLIP * N_SLICE;
+  mitmBits = new Uint8Array(Math.ceil(nStates / 8));
+  mitmBits[0] = 1; // the solved state, distance 0
+  let frontier = new Int32Array([0]);
+  for (let d = 0; d < MITM_DEPTH; d++) {
+    const last = d === MITM_DEPTH - 1;
+    const next = last ? null : new Int32Array(frontier.length * 18);
+    let nCount = 0;
+    for (let fi = 0; fi < frontier.length; fi++) {
+      const idx = frontier[fi];
+      const slice = idx % N_SLICE;
+      const restIdx = (idx - slice) / N_SLICE;
+      const flip = restIdx % N_FLIP;
+      const twist = (restIdx - flip) / N_FLIP;
+      const tBase = twist * 18;
+      const fBase = flip * 18;
+      const sBase = slice * 18;
+      for (let m = 0; m < 18; m++) {
+        const nidx = (twistMove[tBase + m] * N_FLIP + flipMove[fBase + m]) * N_SLICE + sliceMove[sBase + m];
+        const byte = nidx >> 3;
+        const bit = 1 << (nidx & 7);
+        if ((mitmBits[byte] & bit) === 0) {
+          mitmBits[byte] |= bit;
+          if (next !== null) next[nCount++] = nidx;
+        }
+      }
+    }
+    if (next !== null) frontier = next.subarray(0, nCount);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +582,7 @@ let nodeLimit = 0;
 // inside the 60 second wall on one CPU; see the self-check notes. Each
 // cube may use an equal share of the budget remaining at its turn, so
 // nodes a cube does not spend flow to the later cubes.
-const SET_NODE_BUDGET = 760_000_000;
+const SET_NODE_BUDGET = 370_000_000;
 const SECURE_NODE_CAP = 4_000_000;
 // In the improvement search, a viewpoint's phase-1 prefix is first
 // capped at (its phase-1 bound + D1_SLACK): good solutions split close
@@ -641,14 +699,25 @@ interface Ctx extends SearchCtx {
 // last entry into G1 shows no solution is lost).
 function dfs1(ctx: Ctx, twist: number, flip: number, slice: number, g: number, prevFace: number): boolean {
   if (++nodeUsed > nodeLimit) throw ABORT;
-  // Lazy bound: read the two slice tables first; the large (twist,
-  // flip) table is touched only when they do not already prune.
   const rest = ctx.d1 - g;
-  const hT = twistPrun[slice * N_TWIST + twist];
-  if (hT > rest) return false;
-  const hF = flipPrun[slice * N_FLIP + flip];
-  if (hF > rest) return false;
-  if (orientPrun[twist * N_FLIP + flip] > rest) return false;
+  if (rest === MITM_DEPTH) {
+    // Exact frontier check: the pairwise bounds saturate here (they
+    // report 7 for many states whose true phase-1 distance is 8 or
+    // more), so consult the exact table instead. A state in the table
+    // has exact distance at most rest, which implies every pairwise
+    // bound passes too, so the table check replaces them at this
+    // depth; a state absent from the table is pruned outright.
+    const idx = (twist * N_FLIP + flip) * N_SLICE + slice;
+    if ((mitmBits[idx >> 3] & (1 << (idx & 7))) === 0) return false;
+  } else {
+    // Lazy bound: read the two slice tables first; the large (twist,
+    // flip) table is touched only when they do not already prune.
+    const hT = twistPrun[slice * N_TWIST + twist];
+    if (hT > rest) return false;
+    const hF = flipPrun[slice * N_FLIP + flip];
+    if (hF > rest) return false;
+    if (orientPrun[twist * N_FLIP + flip] > rest) return false;
+  }
   if (twist === 0 && flip === 0 && slice === 0) {
     if (g < ctx.d1) return false;
     const found = tryPhase2(ctx);
